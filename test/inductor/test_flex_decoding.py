@@ -1219,6 +1219,29 @@ def forward(self, arg0_1, arg1_1, arg2_1, arg3_1, arg4_1):
         self.assertEqual(out, ref, atol=1e-2, rtol=1e-2)
 
     @supported_platform
+    @skip_on_cpu
+    def test_ragged_batch_long_kv(self, device):
+        # B * KV_H = 256 fills the SMs of most GPUs, so the occupancy rule alone gives
+        # one split; the long-KV floor in get_split_k splits the KV in 4.
+        Q_B, Q_H, KV_H, KV_S = 64, 16, 4, 8192
+        lengths = torch.full((Q_B,), 256, device=device, dtype=torch.int32)
+        lengths[5] = KV_S
+
+        def mask_mod(b, h, q_idx, kv_idx):
+            return kv_idx < lengths[b]
+
+        block_mask = create_block_mask(mask_mod, Q_B, 1, 1, KV_S, device=device)
+        self.run_test(
+            Q_B=Q_B,
+            Q_H=Q_H,
+            KV_B=Q_B,
+            KV_H=KV_H,
+            KV_S=KV_S,
+            block_mask=block_mask,
+            device=device,
+        )
+
+    @supported_platform
     def test_block_mask_without_full_blocks(self, device):
         offsets = torch.arange(B, device=device) * 300
 
@@ -1897,6 +1920,19 @@ class TestGetSplitKDeviceRouting(common_utils.TestCase):
 
         self.assertEqual(calls, [torch.device("cuda", 1)])
         self.assertEqual(split_k, 80 // (2 * 4) * 2)
+
+    def test_split_k_keeps_splitting_long_kv(self):
+        device = torch.device("cuda", 0)
+        with patch.object(
+            CudaInterface, "get_multi_processor_count", lambda device=None: 80
+        ):
+            # B * H fills the SMs: short KV gets one split, long KV one per 2048 keys,
+            # at most 8.
+            self.assertEqual(get_split_k(64, 8, 1024, device), 1)
+            self.assertEqual(get_split_k(64, 8, 8192, device), 4)
+            self.assertEqual(get_split_k(64, 8, 65536, device), 8)
+            # Small batches keep the occupancy-based split count.
+            self.assertEqual(get_split_k(2, 4, 16384, device), 80 // (2 * 4) * 2)
 
 
 instantiate_device_type_tests(

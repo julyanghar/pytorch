@@ -160,6 +160,11 @@ flex_decoding_template = TritonTemplate(
 )
 
 
+# Smallest KV length per split, and the most splits, for the long-KV floor in get_split_k.
+_MIN_KV_PER_SPLIT = 2048
+_MAX_LONG_KV_SPLITS = 8
+
+
 def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     interface = get_interface_for_device(device)
     num_SM = interface.get_multi_processor_count(device)
@@ -170,6 +175,11 @@ def get_split_k(B: int, H: int, Mk: int, device: torch.device) -> int:
     # TODO: workload evening at runtime for splits fully masked out.
     # Before we have runtime workload evening, assign 2 splits per SM.
     split_k = max(split_k, 1)
+    # Once B * H fills the SMs the rule above gives a single split, so in a batch of
+    # rows of very different lengths (decoding with a block mask) the longest row is
+    # read by one program per KV head and sets the kernel time. Keep splitting a long
+    # KV; splits that cover none of a short row's blocks do no work.
+    split_k = max(split_k, min(Mk // _MIN_KV_PER_SPLIT, _MAX_LONG_KV_SPLITS))
 
     return split_k
 
@@ -288,7 +298,9 @@ def create_flex_decoding_kernel(*args, out_dtype: torch.dtype, **kwargs):
 
     kernel_options.setdefault("SM_SCALE", scale)
     if "SPLIT_KV" not in kernel_options:
-        kernel_options["SPLIT_KV"] = get_split_k(B, Hkv, seq_len_kv, device)
+        kernel_options["SPLIT_KV"] = get_split_k(
+            B, Hkv, V.graph.sizevars.optimization_hint(seq_len_kv), device
+        )
     MAX_SPLIT_KV = kernel_options["SPLIT_KV"]
 
     # create config dependent intermediate buffers
